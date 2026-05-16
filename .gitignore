@@ -1,0 +1,41 @@
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+
+# VS Code (usually keep settings out of repo)
+.vscode/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Environments
+.venv/
+venv/
+ENV/
+
+# Local env files
+.env
+.env.*
+
+# --- PlatformIO / ESP32 ---
+.pio/
+.pioenvs/
+.piolibdeps/
+.pio-build/
+
+# --- Logs / temp ---
+*.log
+*.tmp
+*.swp
+
+# --- todo file ---
+test_task_1_todo.*
+.test_task_1_todo.*

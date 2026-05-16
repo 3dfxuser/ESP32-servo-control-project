@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>ESP32 Servo Control</title>
+    <!-- Подключаем стили из папки static (Flask по умолчанию раздаёт её как /static) -->
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="page">
+        <div class="card">
+            <h1>ESP32 Servo Control</h1>
+            <p class="subtitle">Servo angle control in the 0–180° range</p>
+
+            <div class="slider-wrap" style="margin-top: 14px;">
+                <div style="display:flex; gap: 14px; flex-wrap: wrap; align-items:center; justify-content: space-between;">
+                    <div>
+                        <strong>Connection:</strong>
+                        <span id="sockStatus" class="pill">socket_server: ...</span>
+                        <span id="espStatus" class="pill">ESP32: ...</span>
+                    </div>
+                </div>
+
+                <div id="espReply" style="margin-top:10px; color: rgba(229,231,235,0.92); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size: 12px; line-height: 1.45;">
+                </div>
+
+                <div id="espDetails" style="margin-top:10px; color: rgba(229,231,235,0.82); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace; font-size: 12px; line-height: 1.45;">
+                </div>
+            </div>
+
+            <div class="controls-row">
+                <button class="control-btn" onclick="sendAngle(0)">MIN</button>
+
+                <div class="slider-wrap angle-control">
+                    <div class="angle-readout"><span id="angleValue">90</span>°</div>
+                    <input
+                        id="angleRange"
+                        type="range"
+                        min="0"
+                        max="180"
+                        step="1"
+                        value="90"
+                        oninput="onAngleInput(this.value)"
+                    >
+                    <label for="angleRange" class="angle-label">Angle</label>
+                </div>
+
+                <button class="control-btn" onclick="sendAngle(180)">MAX</button>
+            </div>
+
+            <p id="status" class="status">Ready to send command</p>
+        </div>
+    </div>
+
+    <!-- Socket.IO from local static copy -->
+    <script src="/static/vendor/socket.io.min.js"></script>
+
+    <script>
+        const angleValueEl = document.getElementById('angleValue');
+        const angleRangeEl = document.getElementById('angleRange');
+        const statusEl = document.getElementById('status');
+        const sockStatusEl = document.getElementById('sockStatus');
+        const espStatusEl = document.getElementById('espStatus');
+        const espReplyEl = document.getElementById('espReply');
+        const espDetailsEl = document.getElementById('espDetails');
+        const THROTTLE_MS = 30;
+        let throttleTimer = null;
+        let lastSendTs = null;
+        let lastStatusTs = null;
+        let hadDisconnect = false;
+
+        // Socket.IO connection
+        const socket = io({ transports: ['websocket', 'polling'] });
+
+        function onAngleInput(value) {
+            angleValueEl.textContent = value;
+
+            if (throttleTimer) return;
+            throttleTimer = setTimeout(() => {
+                throttleTimer = null;
+                sendCurrentAngle();
+            }, THROTTLE_MS);
+        }
+
+        // Helper function to set pill status.
+        function setPill(el, text, kind) {
+            el.textContent = text;
+            el.className = `pill ${kind}`;
+        }
+
+        function cmdName(id) {
+            const m = {
+                0x01: 'SET_ANGLE',
+                0x02: 'SET_ANGLE_ACK',
+                0x03: 'PING',
+                0x04: 'STATUS_REQ',
+                0x05: 'SET_HB_INTERVAL',
+                0x82: 'ACK',
+                0x83: 'PONG',
+                0x84: 'STATUS_RSP',
+                0xE0: 'ERROR_RSP',
+            };
+            if (typeof id !== 'number') return 'UNKNOWN';
+            return m[id] || `0x${id.toString(16).toUpperCase().padStart(2, '0')}`;
+        }
+
+        function errName(code) {
+            const m = {
+                0: 'OK',
+                1: 'ERR_OUT_OF_RANGE',
+                2: 'ERR_BAD_LEN',
+                3: 'ERR_UNKNOWN_CMD',
+                4: 'ERR_NO_ESP (socket-server)',
+                5: 'ERR_TIMEOUT (socket-server)',
+            };
+            if (typeof code !== 'number') return 'ERR_UNKNOWN';
+            return m[code] || `ERR_${code}`;
+        }
+
+        function decodeFlags(flags) {
+            const f = Number(flags) || 0;
+            const bits = [];
+            if (f & 0x01) bits.push('server_connected');
+            if (f & 0x02) bits.push('eth_reserved');
+            if (f & 0x04) bits.push('wifi_connected');
+            if (bits.length === 0) bits.push('none');
+            return `0x${f.toString(16).padStart(2, '0')} (${bits.join(', ')})`;
+        }
+
+        function humanRssi(rssi) {
+            if (typeof rssi !== 'number') return '';
+            if (rssi <= -120) return `${rssi} dBm (very weak)`;
+            if (rssi <= -90) return `${rssi} dBm (weak)`;
+            if (rssi <= -70) return `${rssi} dBm (ok)`;
+            return `${rssi} dBm (good)`;
+        }
+
+        function syncAngleFromStatus(requestedAngle, targetAngle) {
+            const sliderMin = Number(angleRangeEl.min);
+            const sliderMax = Number(angleRangeEl.max);
+
+            let displayAngle = Number(targetAngle);
+            if (!Number.isFinite(displayAngle)) {
+                displayAngle = Number(requestedAngle);
+            }
+            if (!Number.isFinite(displayAngle)) return;
+
+            if (displayAngle < sliderMin) displayAngle = sliderMin;
+            if (displayAngle > sliderMax) displayAngle = sliderMax;
+
+            angleRangeEl.value = String(displayAngle);
+            angleValueEl.textContent = String(displayAngle);
+        }
+
+        function applyStatus(j) {
+            if (!j || typeof j !== 'object') return;
+
+            if (j.socket_server === 'ok') setPill(sockStatusEl, 'socket_server: ok', 'ok');
+            else if (j.socket_server === 'down') setPill(sockStatusEl, 'socket_server: down', 'bad');
+            else if (j.socket_server === 'timeout') setPill(sockStatusEl, 'socket_server: timeout', 'bad');
+            else setPill(sockStatusEl, 'socket_server: error', 'bad');
+
+            if (j.esp === 'ok') setPill(espStatusEl, 'ESP32: ok', 'ok');
+            else if (j.esp === 'down') setPill(espStatusEl, 'ESP32: down', 'bad');
+            else if (j.esp === 'timeout') setPill(espStatusEl, 'ESP32: timeout', 'bad');
+            else setPill(espStatusEl, 'ESP32: unknown', 'muted');
+
+            if (j.esp_reply && typeof j.esp_reply === 'object') {
+                const e = j.esp_reply;
+
+                // STATUS response
+                if ('sw_ver' in e) {
+                    const reqA = ('requested_angle' in e) ? e.requested_angle : e.angle;
+                    const tgtA = ('target_angle' in e) ? e.target_angle : e.angle;
+                    const flags = e.flags ?? 0;
+                    const rssi = e.rssi;
+
+                    syncAngleFromStatus(reqA, tgtA);
+
+                    const now = Date.now();
+                    let statusAge = '';
+                    if (lastStatusTs != null) statusAge = ` (+${now - lastStatusTs}ms)`;
+                    lastStatusTs = now;
+
+                    espReplyEl.textContent = [
+                        `STATUS${statusAge}: sw=${e.sw_ver} proto=${e.proto_ver}`,
+                        `requested=${reqA} target=${tgtA}`,
+                        `flags=${decodeFlags(flags)}`,
+                        `rssi=${humanRssi(rssi)}`,
+                    ].join(' | ');
+
+                    espDetailsEl.textContent = '';
+                    return;
+                }
+
+                // ERROR response
+                if ('error' in e) {
+                    const code = Number(e.error);
+                    const cmd = Number(e.cmd ?? 0);
+                    espReplyEl.textContent = `ERROR: ${errName(code)} (code=${code}) on cmd=${cmdName(cmd)} (${cmd})`;
+                    espDetailsEl.textContent = '';
+                    return;
+                }
+
+                // Unknown/Raw response
+                espReplyEl.textContent = '';
+                espDetailsEl.textContent = JSON.stringify(e);
+            } else {
+                espReplyEl.textContent = '';
+                espDetailsEl.textContent = '';
+            }
+        }
+
+        socket.on('connect', () => {
+            setPill(sockStatusEl, 'socket_server: ...', 'muted');
+            setPill(espStatusEl, 'ESP32: ...', 'muted');
+
+            if (hadDisconnect) {
+                statusEl.textContent = 'Flask connection restored';
+                statusEl.className = 'status ok';
+                hadDisconnect = false;
+            }
+        });
+
+        socket.on('disconnect', () => {
+            hadDisconnect = true;
+            setPill(sockStatusEl, 'socket_server: down', 'bad');
+            setPill(espStatusEl, 'ESP32: unknown', 'muted');
+            espReplyEl.textContent = '';
+            espDetailsEl.textContent = '';
+            statusEl.textContent = 'Flask connection lost, waiting for reconnect';
+            statusEl.className = 'status error';
+        });
+
+        socket.on('hello', (msg) => {
+            applyStatus(msg);
+        });
+
+        socket.on('status', (j) => {
+            applyStatus(j);
+        });
+
+        socket.on('set_angle_result', (r) => {
+            if (!r || typeof r !== 'object') return;
+            if (!r.ok) {
+                statusEl.textContent = `Error: ${r.error || 'Unknown error'}`;
+                statusEl.className = 'status error';
+                return;
+            }
+
+            const now = Date.now();
+            let sendLag = '';
+            if (lastSendTs != null) sendLag = ` (+${now - lastSendTs}ms)`;
+            lastSendTs = now;
+
+            statusEl.textContent = `Sent: ANGLE:${r.angle}${r.waited_reply ? ' (waited for reply)' : ''}${sendLag}`;
+            statusEl.className = 'status ok';
+            angleRangeEl.value = String(r.angle);
+            angleValueEl.textContent = String(r.angle);
+        });
+
+        function sendAngle(angle) {
+            const normalizedAngle = Number(angle);
+            const payload = { angle: normalizedAngle };
+
+            if (!socket.connected) {
+                statusEl.textContent = 'Flask reconnecting, command not sent yet';
+                statusEl.className = 'status error';
+                return;
+            }
+
+            statusEl.textContent = `Sending ANGLE:${normalizedAngle}...`;
+            statusEl.className = 'status pending';
+
+            socket.emit('set_angle', payload);
+        }
+
+        function sendCurrentAngle() {
+            sendAngle(angleRangeEl.value);
+        }
+    </script>
+
+</body>
+</html>
