@@ -64,10 +64,13 @@
         const espReplyEl = document.getElementById('espReply');
         const espDetailsEl = document.getElementById('espDetails');
         const THROTTLE_MS = 30;
+        const STATUS_SYNC_GUARD_MS = 4500;
         let throttleTimer = null;
         let lastSendTs = null;
         let lastStatusTs = null;
         let hadDisconnect = false;
+        let pendingAngle = null;
+        let pendingAngleTs = 0;
 
         // Socket.IO connection
         const socket = io({ transports: ['websocket', 'polling'] });
@@ -150,6 +153,11 @@
 
             angleRangeEl.value = String(displayAngle);
             angleValueEl.textContent = String(displayAngle);
+
+            if (pendingAngle !== null && displayAngle === pendingAngle) {
+                pendingAngle = null;
+                pendingAngleTs = 0;
+            }
         }
 
         function applyStatus(j) {
@@ -175,7 +183,15 @@
                     const flags = e.flags ?? 0;
                     const rssi = e.rssi;
 
-                    syncAngleFromStatus(reqA, tgtA);
+                    // Determine which angle to trust for syncing the slider: prefer target_angle, but if it's missing/invalid, fallback to requested_angle.
+                    const statusAngleRaw = Number.isFinite(Number(tgtA)) ? Number(tgtA) : Number(reqA);
+                    const nowForGuard = Date.now();
+                    const guardActive = pendingAngle !== null && (nowForGuard - pendingAngleTs) < STATUS_SYNC_GUARD_MS;
+
+                    // Ignore stale status snapshots right after sending a new angle.
+                    if (!(guardActive && Number.isFinite(statusAngleRaw) && statusAngleRaw !== pendingAngle)) {
+                        syncAngleFromStatus(reqA, tgtA);
+                    }
 
                     const now = Date.now();
                     let statusAge = '';
@@ -262,6 +278,11 @@
         function sendAngle(angle) {
             const normalizedAngle = Number(angle);
             const payload = { angle: normalizedAngle };
+
+            pendingAngle = normalizedAngle;
+            pendingAngleTs = Date.now();
+            angleRangeEl.value = String(normalizedAngle);
+            angleValueEl.textContent = String(normalizedAngle);
 
             if (!socket.connected) {
                 statusEl.textContent = 'Flask reconnecting, command not sent yet';
